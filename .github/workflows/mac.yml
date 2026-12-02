@@ -1,0 +1,61 @@
+# Builds the semflow laptop app for Apple silicon Macs. The source lives in a private
+# repository; this public repository holds only this workflow, so the macOS runner is free.
+# It runs only by hand (no push/PR triggers, so forks can never run it with the key).
+# Shell steps only, no JavaScript actions. Nothing secret is ever printed.
+name: mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit (40-character SHA) or branch of the source to build"
+        required: true
+        default: main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private source (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^([0-9a-f]{40}|[A-Za-z0-9._/-]{1,100})$ ]] || { echo "Bad ref"; exit 1; }
+          umask 077
+          KEYDIR="$RUNNER_TEMP/ssh"; mkdir -p "$KEYDIR"
+          printf '%s\n' "$DEPLOY_KEY" > "$KEYDIR/key"
+          # GitHub's published host key (api.github.com/meta), pinned.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$KEYDIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $KEYDIR/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$KEYDIR/known_hosts -o StrictHostKeyChecking=yes"
+          git init -q src
+          cd src
+          git remote add origin git@github.com:jobnestor/semflow.git
+          git fetch -q --depth 1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          git rev-parse HEAD > "$RUNNER_TEMP/sha"
+          rm -rf "$KEYDIR"
+      - name: Build, test and sign
+        working-directory: src
+        run: scripts/build-mac.sh
+      - name: Publish release (binary + checksum)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHA="$(cat "$RUNNER_TEMP/sha")"
+          TAG="mac-${SHA:0:12}"
+          FILES=(src/target/semflow-macos src/target/semflow-macos.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --prerelease \
+              --title "semflow for Mac ($TAG)" \
+              --notes "Apple silicon, macOS 11 or later, ad-hoc signed. Source commit ${SHA:0:12}."
+          fi
